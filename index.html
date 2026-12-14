@@ -1508,18 +1508,43 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       }
     }
 
+    // Convert large millisecond timestamps into safe 32-bit integers (compatible with both int and bigint columns)
+    function toSafeInt32(val) {
+      let n = Number(val) || 0;
+      if (!Number.isFinite(n)) return 0;
+      if (Math.abs(n) > 2147483647) {
+        n = Math.trunc(n / 1000);
+      }
+      n = Math.trunc(n);
+      if (n > 2147483647) return 2147483647;
+      if (n < -2147483648) return -2147483648;
+      return n;
+    }
+
+    // Deduplicate array by id, keeping first occurrence (or latest when iterating)
+    function dedupeById(items) {
+      const seen = new Set();
+      return items.filter(item => {
+        if (!item || !item.id || seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      });
+    }
+
     // Normalize categories and bookmarks schema consistently
     function normalizeData(rawCatsList, rawBmsList) {
-      let cats = Array.isArray(rawCatsList) && rawCatsList.length > 0 ? rawCatsList.map(c => ({ ...c })) : defaultCategories.map(c => ({ ...c }));
-      cats.forEach((c, idx) => {
-        if (c.sort_order === undefined || c.sort_order === null) {
-          c.sort_order = idx + 1;
-        }
-      });
+      const sourceCats = Array.isArray(rawCatsList) && rawCatsList.length > 0 ? rawCatsList : defaultCategories;
+      let cats = dedupeById(sourceCats.map((c, idx) => ({
+        id: String(c.id || ('cat_' + (idx + 1))),
+        name: String(c.name || '未命名分類'),
+        icon: String(c.icon || '📁'),
+        color: String(c.color || '#6366f1'),
+        sort_order: toSafeInt32((c.sort_order === undefined || c.sort_order === null) ? (idx + 1) : c.sort_order)
+      })));
       cats.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
 
       const defaultCatId = cats[0]?.id || 'chat';
-      const bms = Array.isArray(rawBmsList) ? rawBmsList.map(b => {
+      const rawBms = Array.isArray(rawBmsList) ? rawBmsList.map(b => {
         let catId = b.category_id || b.category;
         if (catId) {
           const foundByName = cats.find(c => c.name === catId || (typeof catId === 'string' && c.name.toLowerCase() === catId.toLowerCase()));
@@ -1531,21 +1556,21 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
           catId = defaultCatId;
         }
         return {
-          id: b.id || ('bm_' + Math.random().toString(36).substring(2, 9)),
-          name: b.name || '未命名連結',
-          url: b.url || '#',
-          category_id: catId,
-          desc_text: b.desc_text || b.desc || '',
-          badge: b.badge || '',
-          badge_type: b.badge_type || (b.badge ? 'custom' : 'hot'),
-          tags: Array.isArray(b.tags) ? b.tags : (typeof b.tags === 'string' ? b.tags.split(',').map(s => s.trim()).filter(Boolean) : []),
-          icon_url: b.icon_url || '',
+          id: String(b.id || ('bm_' + Math.random().toString(36).substring(2, 9))),
+          name: String(b.name || '未命名連結'),
+          url: String(b.url || '#'),
+          category_id: String(catId),
+          desc_text: String(b.desc_text || b.desc || ''),
+          badge: String(b.badge || ''),
+          badge_type: String(b.badge_type || (b.badge ? 'custom' : 'hot')),
+          tags: Array.isArray(b.tags) ? b.tags.map(String) : (typeof b.tags === 'string' ? b.tags.split(',').map(s => s.trim()).filter(Boolean) : []),
+          icon_url: String(b.icon_url || ''),
           is_pinned: !!b.is_pinned,
-          sort_order: b.sort_order || 0
+          sort_order: toSafeInt32(b.sort_order || 0)
         };
       }) : [];
 
-      return { cats, bms };
+      return { cats, bms: dedupeById(rawBms) };
     }
 
     // Local Storage Loader & Schema Normalizer (Scans all potential keys)
@@ -1597,13 +1622,13 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         const res = await operationPromise;
         if (res && res.error) {
           console.error(`${actionLabel}錯誤:`, res.error);
-          showToast(`${actionLabel}失敗：${res.error.message || '請檢查 Supabase 設定或資料表'}`, 'danger', 4500);
+          showToast(`${actionLabel}失敗：${res.error.message || '請檢查 Supabase 設定或資料表'}`, 'danger', 8000);
           return { ok: false, error: res.error, data: res.data };
         }
         return { ok: true, error: null, data: res ? res.data : null };
       } catch (err) {
         console.error(`${actionLabel}例外:`, err);
-        showToast(`${actionLabel}失敗：${err.message || '網路異常'}`, 'danger', 4500);
+        showToast(`${actionLabel}失敗：${err.message || '網路異常'}`, 'danger', 8000);
         return { ok: false, error: err };
       }
     }
@@ -2082,7 +2107,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         badge,
         badge_type: badge ? 'custom' : 'hot',
         is_pinned,
-        sort_order: Date.now()
+        sort_order: toSafeInt32(Date.now())
       };
 
       if (existingIndex >= 0) {
