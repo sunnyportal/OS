@@ -1241,6 +1241,11 @@ alter table bookmarks enable row level security;
 create policy "Public Categories" on categories for all using (true) with check (true);
 create policy "Public Bookmarks" on bookmarks for all using (true) with check (true);</div>
         </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px;">
+          <button type="button" class="action-btn" style="height: 34px; font-size: 0.82rem;" onclick="manualPullFromCloud()">🔄 立即從雲端同步</button>
+          <button type="button" class="action-btn" style="height: 34px; font-size: 0.82rem;" onclick="forcePushLocalToCloud()">⬆️ 以本機覆蓋雲端</button>
+          <button type="button" class="action-btn" style="height: 34px; font-size: 0.82rem;" onclick="copySyncShareLink()">🔗 複製跨機設定連結</button>
+        </div>
       </div>
       <div class="modal-footer" style="justify-content: space-between;">
         <button type="button" class="modal-btn cancel" onclick="disconnectCloud()">清除雲端連線</button>
@@ -1416,6 +1421,9 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
     let currentCategory = 'all';
     let supabaseClient = null;
     let isCloudConnected = false;
+    let realtimeChannel = null;
+    let isSyncing = false;
+    let realtimeSyncTimer = null;
 
     // Helper: HTML Escaping
     function escapeHtml(str) {
@@ -1473,58 +1481,48 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
 
     // Database / Storage Initializer
     async function initApp() {
+      applySyncFromHash();
       loadLocalData();
-      initSupabase();
       renderCategoryTabs();
       renderGrid();
       updateCategorySelectOptions();
+      await initSupabase();
     }
 
-    // Local Storage Loader & Schema Normalizer (Scans all potential keys)
-    function loadLocalData() {
-      // 1. Load categories
-      const rawCats = localStorage.getItem('ai_portal_categories_v2') || 
-                      localStorage.getItem('ai_portal_categories') || 
-                      localStorage.getItem('categories');
+    // Apply #sync= base64 config from URL hash if present (stays client-side only)
+    function applySyncFromHash() {
+      const hash = window.location.hash || '';
+      if (!hash.startsWith('#sync=')) return;
       try {
-        categories = rawCats ? JSON.parse(rawCats) : defaultCategories;
+        const encoded = hash.slice(6).replace(/-/g, '+').replace(/_/g, '/');
+        const jsonStr = decodeURIComponent(escape(atob(encoded)));
+        const cfg = JSON.parse(jsonStr);
+        if (cfg && cfg.url && cfg.key) {
+          localStorage.setItem('ai_portal_sb_url', String(cfg.url).trim());
+          localStorage.setItem('ai_portal_sb_key', String(cfg.key).trim());
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+          showToast('已自動套用雲端同步設定！', 'success');
+        }
       } catch (e) {
-        categories = defaultCategories;
+        console.warn('Invalid sync hash:', e);
       }
+    }
 
-      // 2. Load bookmarks
-      const rawBms = localStorage.getItem('ai_portal_bookmarks_v2') || 
-                     localStorage.getItem('ai_portal_bookmarks') || 
-                     localStorage.getItem('ai_bookmarks') || 
-                     localStorage.getItem('bookmarks');
-      try {
-        bookmarks = rawBms ? JSON.parse(rawBms) : defaultBookmarks;
-      } catch (e) {
-        bookmarks = defaultBookmarks;
-      }
-
-      if (!Array.isArray(categories) || categories.length === 0) {
-        categories = defaultCategories;
-      }
-      if (!Array.isArray(bookmarks) || bookmarks.length === 0) {
-        bookmarks = defaultBookmarks;
-      }
-
-      // Ensure each category has sort_order and sort them
-      categories.forEach((c, idx) => {
+    // Normalize categories and bookmarks schema consistently
+    function normalizeData(rawCatsList, rawBmsList) {
+      let cats = Array.isArray(rawCatsList) && rawCatsList.length > 0 ? rawCatsList.map(c => ({ ...c })) : defaultCategories.map(c => ({ ...c }));
+      cats.forEach((c, idx) => {
         if (c.sort_order === undefined || c.sort_order === null) {
           c.sort_order = idx + 1;
         }
       });
-      categories.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+      cats.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
 
-      // Backward compatibility normalization & auto-relinking for bookmarks
-      const defaultCatId = categories[0]?.id || 'chat';
-      bookmarks = bookmarks.map(b => {
+      const defaultCatId = cats[0]?.id || 'chat';
+      const bms = Array.isArray(rawBmsList) ? rawBmsList.map(b => {
         let catId = b.category_id || b.category;
-        // If catId was saved as a category name, link to category ID
         if (catId) {
-          const foundByName = categories.find(c => c.name === catId || (typeof catId === 'string' && c.name.toLowerCase() === catId.toLowerCase()));
+          const foundByName = cats.find(c => c.name === catId || (typeof catId === 'string' && c.name.toLowerCase() === catId.toLowerCase()));
           if (foundByName) {
             catId = foundByName.id;
           }
@@ -1532,7 +1530,6 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         if (!catId) {
           catId = defaultCatId;
         }
-
         return {
           id: b.id || ('bm_' + Math.random().toString(36).substring(2, 9)),
           name: b.name || '未命名連結',
@@ -1546,8 +1543,45 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
           is_pinned: !!b.is_pinned,
           sort_order: b.sort_order || 0
         };
-      });
+      }) : [];
 
+      return { cats, bms };
+    }
+
+    // Local Storage Loader & Schema Normalizer (Scans all potential keys)
+    function loadLocalData() {
+      const rawCats = localStorage.getItem('ai_portal_categories_v2') || 
+                      localStorage.getItem('ai_portal_categories') || 
+                      localStorage.getItem('categories');
+      let parsedCats = null;
+      try {
+        parsedCats = rawCats ? JSON.parse(rawCats) : defaultCategories;
+      } catch (e) {
+        parsedCats = defaultCategories;
+      }
+
+      const rawBms = localStorage.getItem('ai_portal_bookmarks_v2') || 
+                     localStorage.getItem('ai_portal_bookmarks') || 
+                     localStorage.getItem('ai_bookmarks') || 
+                     localStorage.getItem('bookmarks');
+      let parsedBms = null;
+      try {
+        parsedBms = rawBms ? JSON.parse(rawBms) : defaultBookmarks;
+      } catch (e) {
+        parsedBms = defaultBookmarks;
+      }
+
+      const hasCloudCfg = !!(localStorage.getItem('ai_portal_sb_url') && localStorage.getItem('ai_portal_sb_key'));
+      if (!Array.isArray(parsedCats) || parsedCats.length === 0) {
+        parsedCats = defaultCategories;
+      }
+      if (!Array.isArray(parsedBms) || (parsedBms.length === 0 && !hasCloudCfg)) {
+        parsedBms = defaultBookmarks;
+      }
+
+      const normalized = normalizeData(parsedCats, parsedBms);
+      categories = normalized.cats;
+      bookmarks = normalized.bms;
       saveLocalData();
     }
 
@@ -1556,84 +1590,201 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       localStorage.setItem('ai_portal_bookmarks_v2', JSON.stringify(bookmarks));
     }
 
+    // Shared helper to check Supabase API responses (v2 returns { error } instead of throwing)
+    async function cloudExec(operationPromise, actionLabel = '雲端同步') {
+      if (!supabaseClient) return { ok: false, error: null };
+      try {
+        const res = await operationPromise;
+        if (res && res.error) {
+          console.error(`${actionLabel}錯誤:`, res.error);
+          showToast(`${actionLabel}失敗：${res.error.message || '請檢查 Supabase 設定或資料表'}`, 'danger', 4500);
+          return { ok: false, error: res.error, data: res.data };
+        }
+        return { ok: true, error: null, data: res ? res.data : null };
+      } catch (err) {
+        console.error(`${actionLabel}例外:`, err);
+        showToast(`${actionLabel}失敗：${err.message || '網路異常'}`, 'danger', 4500);
+        return { ok: false, error: err };
+      }
+    }
+
+    // Clean up existing Realtime channel
+    function cleanupRealtime() {
+      if (realtimeSyncTimer) {
+        clearTimeout(realtimeSyncTimer);
+        realtimeSyncTimer = null;
+      }
+      if (supabaseClient && realtimeChannel) {
+        try {
+          supabaseClient.removeChannel(realtimeChannel);
+        } catch (e) {
+          console.warn('Cleanup channel notice:', e);
+        }
+      }
+      realtimeChannel = null;
+    }
+
     // Supabase Cloud Sync Initializer
-    function initSupabase() {
+    async function initSupabase() {
+      cleanupRealtime();
       const sbUrl = localStorage.getItem('ai_portal_sb_url');
       const sbKey = localStorage.getItem('ai_portal_sb_key');
 
       if (sbUrl && sbKey && window.supabase) {
         try {
           supabaseClient = window.supabase.createClient(sbUrl, sbKey);
-          isCloudConnected = true;
-          updateCloudStatusUI(true);
-          syncFromCloud();
-          setupRealtime();
+          const ok = await syncFromCloud(true);
+          if (ok) {
+            isCloudConnected = true;
+            updateCloudStatusUI(true);
+            setupRealtime();
+          } else {
+            isCloudConnected = false;
+            updateCloudStatusUI(false, '同步異常');
+          }
+          return ok;
         } catch (err) {
           console.error('Supabase Init Error:', err);
-          updateCloudStatusUI(false);
+          supabaseClient = null;
+          isCloudConnected = false;
+          updateCloudStatusUI(false, '連線失敗');
+          showToast('Supabase 初始化失敗，請確認 URL 與 Key 是否正確', 'danger', 4500);
+          return false;
         }
       } else {
+        supabaseClient = null;
+        isCloudConnected = false;
         updateCloudStatusUI(false);
+        return false;
       }
     }
 
-    function updateCloudStatusUI(connected) {
+    function updateCloudStatusUI(connected, customLabel = '') {
       const badge = document.getElementById('cloudStatusBadge');
       const text = document.getElementById('cloudStatusText');
       if (connected) {
         badge.classList.add('connected');
-        text.innerText = '雲端已同步';
+        text.innerText = customLabel || '雲端已同步';
       } else {
         badge.classList.remove('connected');
-        text.innerText = '本地模式';
+        text.innerText = customLabel || '本地模式';
       }
     }
 
-    // Sync From Cloud to Local (Never overwrite newly created local items)
-    async function syncFromCloud() {
-      if (!supabaseClient) return;
+    // Sync From Cloud to Local (Cloud is Single Source of Truth; only seeds empty cloud DB)
+    async function syncFromCloud(showErrors = false) {
+      if (!supabaseClient || isSyncing) return isCloudConnected;
+      isSyncing = true;
       try {
         const { data: cloudCats, error: catErr } = await supabaseClient.from('categories').select('*').order('sort_order', { ascending: true });
         const { data: cloudBms, error: bmErr } = await supabaseClient.from('bookmarks').select('*').order('sort_order', { ascending: false });
 
-        if (!catErr && cloudCats && cloudCats.length > 0) {
-          const cloudCatIds = new Set(cloudCats.map(c => c.id));
-          const localOnlyCats = categories.filter(c => !cloudCatIds.has(c.id));
-          if (localOnlyCats.length > 0) {
-            await supabaseClient.from('categories').upsert(localOnlyCats);
+        if (catErr || bmErr) {
+          const err = catErr || bmErr;
+          console.error('Sync from cloud error:', err);
+          if (showErrors) {
+            showToast(`雲端讀取失敗：${err.message || '請確認已執行建表 SQL 且 URL/Key 正確'}`, 'danger', 5000);
           }
-          categories = [...cloudCats, ...localOnlyCats];
-          categories.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-        } else if (categories.length > 0 && (!cloudCats || cloudCats.length === 0)) {
-          await supabaseClient.from('categories').upsert(categories);
+          updateCloudStatusUI(false, '同步失敗');
+          isCloudConnected = false;
+          return false;
         }
 
-        if (!bmErr && cloudBms && cloudBms.length > 0) {
-          const cloudBmIds = new Set(cloudBms.map(b => b.id));
-          const localOnlyBms = bookmarks.filter(b => !cloudBmIds.has(b.id));
-          if (localOnlyBms.length > 0) {
-            await supabaseClient.from('bookmarks').upsert(localOnlyBms);
+        const safeCloudCats = Array.isArray(cloudCats) ? cloudCats : [];
+        const safeCloudBms = Array.isArray(cloudBms) ? cloudBms : [];
+
+        // Only seed Supabase when BOTH tables in cloud are completely empty
+        if (safeCloudCats.length === 0 && safeCloudBms.length === 0) {
+          if (categories.length > 0) {
+            const catRes = await cloudExec(supabaseClient.from('categories').upsert(categories), '初始化分類');
+            if (!catRes.ok) return false;
           }
-          bookmarks = [...cloudBms, ...localOnlyBms];
-        } else if (bookmarks.length > 0 && (!cloudBms || cloudBms.length === 0)) {
-          await supabaseClient.from('bookmarks').upsert(bookmarks);
+          if (bookmarks.length > 0) {
+            const bmRes = await cloudExec(supabaseClient.from('bookmarks').upsert(bookmarks), '初始化書籤');
+            if (!bmRes.ok) return false;
+          }
+        } else {
+          // Cloud has data -> replace local state completely so deleted/edited items never resurrect
+          const normalized = normalizeData(
+            safeCloudCats.length > 0 ? safeCloudCats : categories,
+            safeCloudBms
+          );
+          categories = normalized.cats;
+          bookmarks = normalized.bms;
+          saveLocalData();
+          renderCategoryTabs();
+          renderGrid();
+          updateCategorySelectOptions();
         }
 
-        saveLocalData();
-        renderCategoryTabs();
-        renderGrid();
-        updateCategorySelectOptions();
+        isCloudConnected = true;
+        updateCloudStatusUI(true);
+        return true;
       } catch (err) {
         console.warn('Sync from cloud notice:', err);
+        if (showErrors) {
+          showToast(`雲端連線異常：${err.message || '無法連線至 Supabase'}`, 'danger', 4500);
+        }
+        isCloudConnected = false;
+        updateCloudStatusUI(false, '同步失敗');
+        return false;
+      } finally {
+        isSyncing = false;
       }
     }
 
-    // Setup Realtime Sync
+    // Replace all cloud data with current local data (for manual overwrite or JSON restore)
+    async function replaceCloudWithLocal() {
+      if (!supabaseClient) return false;
+      const { data: existingCats, error: catErr } = await supabaseClient.from('categories').select('id');
+      if (catErr) {
+        showToast(`讀取雲端分類失敗：${catErr.message}`, 'danger', 4500);
+        return false;
+      }
+      const { data: existingBms, error: bmErr } = await supabaseClient.from('bookmarks').select('id');
+      if (bmErr) {
+        showToast(`讀取雲端書籤失敗：${bmErr.message}`, 'danger', 4500);
+        return false;
+      }
+
+      const localCatIds = new Set(categories.map(c => c.id));
+      const staleCatIds = (existingCats || []).map(c => c.id).filter(id => !localCatIds.has(id));
+      if (staleCatIds.length > 0) {
+        const delCatRes = await cloudExec(supabaseClient.from('categories').delete().in('id', staleCatIds), '清理舊分類');
+        if (!delCatRes.ok) return false;
+      }
+
+      const localBmIds = new Set(bookmarks.map(b => b.id));
+      const staleBmIds = (existingBms || []).map(b => b.id).filter(id => !localBmIds.has(id));
+      if (staleBmIds.length > 0) {
+        const delBmRes = await cloudExec(supabaseClient.from('bookmarks').delete().in('id', staleBmIds), '清理舊連結');
+        if (!delBmRes.ok) return false;
+      }
+
+      if (categories.length > 0) {
+        const upCatRes = await cloudExec(supabaseClient.from('categories').upsert(categories), '上傳分類');
+        if (!upCatRes.ok) return false;
+      }
+      if (bookmarks.length > 0) {
+        const upBmRes = await cloudExec(supabaseClient.from('bookmarks').upsert(bookmarks), '上傳連結');
+        if (!upBmRes.ok) return false;
+      }
+      return true;
+    }
+
+    // Setup Realtime Sync (debounced to avoid race loops)
     function setupRealtime() {
       if (!supabaseClient) return;
-      supabaseClient.channel('schema-db-changes')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, () => syncFromCloud())
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'bookmarks' }, () => syncFromCloud())
+      cleanupRealtime();
+      const scheduleSync = () => {
+        if (realtimeSyncTimer) clearTimeout(realtimeSyncTimer);
+        realtimeSyncTimer = setTimeout(() => {
+          syncFromCloud(false);
+        }, 300);
+      };
+      realtimeChannel = supabaseClient.channel('schema-db-changes')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, scheduleSync)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'bookmarks' }, scheduleSync)
         .subscribe();
     }
 
@@ -1829,11 +1980,10 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         showToast(bm.is_pinned ? `已將「${bm.name}」設為常用 ⭐` : `已取消「${bm.name}」常用`, 'info');
 
         if (supabaseClient) {
-          try {
-            await supabaseClient.from('bookmarks').update({ is_pinned: bm.is_pinned }).eq('id', id);
-          } catch (e) {
-            console.error('Cloud pin error:', e);
-          }
+          await cloudExec(
+            supabaseClient.from('bookmarks').update({ is_pinned: bm.is_pinned }).eq('id', id),
+            '更新常用狀態'
+          );
         }
       }
     }
@@ -1966,11 +2116,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       }, 120);
 
       if (supabaseClient) {
-        try {
-          await supabaseClient.from('bookmarks').upsert(newBm);
-        } catch (err) {
-          console.error('Cloud upsert error:', err);
-        }
+        await cloudExec(supabaseClient.from('bookmarks').upsert(newBm), '儲存連結到雲端');
       }
     });
 
@@ -1986,11 +2132,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       showToast(`已刪除「${name}」連結`, 'info');
 
       if (supabaseClient) {
-        try {
-          await supabaseClient.from('bookmarks').delete().eq('id', id);
-        } catch (err) {
-          console.error('Cloud delete error:', err);
-        }
+        await cloudExec(supabaseClient.from('bookmarks').delete().eq('id', id), '從雲端刪除連結');
       }
     }
 
@@ -2059,17 +2201,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
           const fromIndex = parseInt(e.dataTransfer.getData('text/plain'), 10);
           const toIndex = idx;
           if (!isNaN(fromIndex) && fromIndex !== toIndex) {
-            const moved = categories.splice(fromIndex, 1)[0];
-            categories.splice(toIndex, 0, moved);
-            categories.forEach((c, i) => { c.sort_order = i + 1; });
-            saveLocalData();
-            renderCategoryManagerList();
-            renderCategoryTabs();
-            updateCategorySelectOptions();
-            showToast(`已將「${moved.name}」移至第 ${toIndex + 1} 位！`, 'success', 1500);
-            if (supabaseClient) {
-              supabaseClient.from('categories').upsert(categories).catch(console.error);
-            }
+            reorderCategory(fromIndex, toIndex, (moved) => `已將「${moved.name}」移至第 ${toIndex + 1} 位！`);
           }
         });
 
@@ -2077,36 +2209,30 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       });
     }
 
-    function moveCategoryUp(index) {
-      if (index <= 0) return;
-      const moved = categories.splice(index, 1)[0];
-      categories.splice(index - 1, 0, moved);
+    async function reorderCategory(fromIndex, toIndex, messageBuilder) {
+      if (fromIndex < 0 || fromIndex >= categories.length || toIndex < 0 || toIndex >= categories.length) return;
+      const moved = categories.splice(fromIndex, 1)[0];
+      categories.splice(toIndex, 0, moved);
       categories.forEach((c, i) => { c.sort_order = i + 1; });
       saveLocalData();
       renderCategoryManagerList();
       renderCategoryTabs();
       updateCategorySelectOptions();
-      showToast(`已將「${moved.name}」往前調整順序`, 'info', 1500);
+      showToast(messageBuilder(moved), 'info', 1500);
 
       if (supabaseClient) {
-        supabaseClient.from('categories').upsert(categories).catch(console.error);
+        await cloudExec(supabaseClient.from('categories').upsert(categories), '更新分類順序');
       }
+    }
+
+    function moveCategoryUp(index) {
+      if (index <= 0) return;
+      reorderCategory(index, index - 1, (moved) => `已將「${moved.name}」往前調整順序`);
     }
 
     function moveCategoryDown(index) {
       if (index >= categories.length - 1) return;
-      const moved = categories.splice(index, 1)[0];
-      categories.splice(index + 1, 0, moved);
-      categories.forEach((c, i) => { c.sort_order = i + 1; });
-      saveLocalData();
-      renderCategoryManagerList();
-      renderCategoryTabs();
-      updateCategorySelectOptions();
-      showToast(`已將「${moved.name}」往後調整順序`, 'info', 1500);
-
-      if (supabaseClient) {
-        supabaseClient.from('categories').upsert(categories).catch(console.error);
-      }
+      reorderCategory(index, index + 1, (moved) => `已將「${moved.name}」往後調整順序`);
     }
 
     async function addNewCategory() {
@@ -2132,11 +2258,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       showToast(`已新增分類「${name}」！`, 'success');
 
       if (supabaseClient) {
-        try {
-          await supabaseClient.from('categories').upsert(newCat);
-        } catch (e) {
-          console.error(e);
-        }
+        await cloudExec(supabaseClient.from('categories').upsert(newCat), '新增分類到雲端');
       }
     }
 
@@ -2150,10 +2272,11 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         const newIcon = prompt('請輸入分類 Emoji 圖示：', cat.icon || '📁');
         if (newIcon) cat.icon = newIcon.trim();
 
-        // Update any bookmarks referencing the old category ID or old name
+        const updatedBms = [];
         bookmarks.forEach(bm => {
           if (bm.category_id === catId || bm.category_id === oldName) {
             bm.category_id = catId;
+            updatedBms.push(bm);
           }
         });
 
@@ -2165,11 +2288,12 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         showToast('分類已更新！', 'success');
 
         if (supabaseClient) {
-          try {
-            await supabaseClient.from('categories').update({ name: cat.name, icon: cat.icon }).eq('id', catId);
-            await supabaseClient.from('bookmarks').upsert(bookmarks);
-          } catch (e) {
-            console.error(e);
+          await cloudExec(
+            supabaseClient.from('categories').update({ name: cat.name, icon: cat.icon }).eq('id', catId),
+            '更新雲端分類'
+          );
+          if (updatedBms.length > 0) {
+            await cloudExec(supabaseClient.from('bookmarks').upsert(updatedBms), '更新分類關聯連結');
           }
         }
       }
@@ -2180,16 +2304,18 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       const cat = categories.find(c => c.id === catId);
       if (!confirm(`確定要刪除「${cat.name}」分類嗎？此分類下的連結將會被移至第一個分類。`)) return;
 
-      categories = categories.filter(c => c.id !== catId);
-      const fallbackCatId = categories[0].id;
+      const updatedBms = [];
+      const remainingCats = categories.filter(c => c.id !== catId);
+      const fallbackCatId = remainingCats[0].id;
 
-      // Reassign bookmarks
       bookmarks.forEach(bm => {
         if (isBookmarkInCategory(bm, catId)) {
           bm.category_id = fallbackCatId;
+          updatedBms.push(bm);
         }
       });
 
+      categories = remainingCats;
       saveLocalData();
       renderCategoryManagerList();
       renderCategoryTabs();
@@ -2198,11 +2324,9 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       showToast(`已刪除「${cat.name}」分類`, 'info');
 
       if (supabaseClient) {
-        try {
-          await supabaseClient.from('categories').delete().eq('id', catId);
-          await supabaseClient.from('bookmarks').update({ category_id: fallbackCatId }).eq('category_id', catId);
-        } catch (e) {
-          console.error(e);
+        await cloudExec(supabaseClient.from('categories').delete().eq('id', catId), '刪除雲端分類');
+        if (updatedBms.length > 0) {
+          await cloudExec(supabaseClient.from('bookmarks').upsert(updatedBms), '重新指派雲端連結分類');
         }
       }
     }
@@ -2218,7 +2342,7 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       document.getElementById('cloudModal').classList.remove('show');
     }
 
-    function saveCloudConfig() {
+    async function saveCloudConfig() {
       const url = document.getElementById('supabaseUrlInput').value.trim();
       const key = document.getElementById('supabaseKeyInput').value.trim();
 
@@ -2229,13 +2353,57 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
       localStorage.setItem('ai_portal_sb_url', url);
       localStorage.setItem('ai_portal_sb_key', key);
 
-      initSupabase();
-      closeCloudModal();
-      showToast('已儲存雲端設定並開始即時同步！', 'success');
+      const ok = await initSupabase();
+      if (ok) {
+        closeCloudModal();
+        showToast('已儲存雲端設定並完成同步！', 'success');
+      }
+    }
+
+    async function manualPullFromCloud() {
+      if (!supabaseClient) {
+        return showToast('請先填入並儲存 Supabase 連線設定！', 'warning');
+      }
+      const ok = await syncFromCloud(true);
+      if (ok) {
+        showToast('已從雲端拉取最新資料！', 'success');
+      }
+    }
+
+    async function forcePushLocalToCloud() {
+      if (!supabaseClient) {
+        return showToast('請先填入並儲存 Supabase 連線設定！', 'warning');
+      }
+      if (!confirm('確定要用「目前這台電腦的資料」完全覆蓋雲端資料庫嗎？其他裝置重新同步後也會變成這份資料。')) return;
+      const ok = await replaceCloudWithLocal();
+      if (ok) {
+        isCloudConnected = true;
+        updateCloudStatusUI(true);
+        showToast('已將本機最新資料完整覆蓋至雲端！', 'success');
+      }
+    }
+
+    function copySyncShareLink() {
+      const url = (document.getElementById('supabaseUrlInput').value || localStorage.getItem('ai_portal_sb_url') || '').trim();
+      const key = (document.getElementById('supabaseKeyInput').value || localStorage.getItem('ai_portal_sb_key') || '').trim();
+      if (!url || !key) {
+        return showToast('請先填寫 Supabase URL 與 Anon Key！', 'warning');
+      }
+      try {
+        const jsonStr = JSON.stringify({ url, key });
+        const encoded = btoa(unescape(encodeURIComponent(jsonStr))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const shareUrl = `${window.location.origin}${window.location.pathname}#sync=${encoded}`;
+        navigator.clipboard.writeText(shareUrl).then(() => {
+          showToast('已複製跨機設定連結！在另兩台筆電開啟此連結一次即可自動設定（請勿公開分享此連結）', 'success', 4500);
+        });
+      } catch (e) {
+        showToast('產生設定連結失敗：' + e.message, 'danger');
+      }
     }
 
     function disconnectCloud() {
       if (confirm('確定要清除雲端同步設定嗎？將回到本機儲存模式。')) {
+        cleanupRealtime();
         localStorage.removeItem('ai_portal_sb_url');
         localStorage.removeItem('ai_portal_sb_key');
         supabaseClient = null;
@@ -2294,17 +2462,18 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         try {
           const json = JSON.parse(e.target.result);
           if (json.categories && json.bookmarks) {
-            if (confirm('確定要還原此 JSON 備份檔嗎？這將會合併並更新現有資料。')) {
-              categories = json.categories;
-              bookmarks = json.bookmarks;
+            if (confirm('確定要還原此 JSON 備份檔嗎？這將會覆蓋並更新現有資料。')) {
+              const normalized = normalizeData(json.categories, json.bookmarks);
+              categories = normalized.cats;
+              bookmarks = normalized.bms;
               saveLocalData();
               renderCategoryTabs();
               renderGrid();
               updateCategorySelectOptions();
 
               if (supabaseClient) {
-                await supabaseClient.from('categories').upsert(categories);
-                await supabaseClient.from('bookmarks').upsert(bookmarks);
+                const ok = await replaceCloudWithLocal();
+                if (!ok) return;
               }
               showToast('JSON 備份資料還原成功！', 'success');
             }
@@ -2313,6 +2482,8 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
           }
         } catch (err) {
           showToast('解析 JSON 檔案失敗：' + err.message, 'danger');
+        } finally {
+          event.target.value = '';
         }
       };
       reader.readAsText(file);
@@ -2363,6 +2534,19 @@ create policy "Public Bookmarks" on bookmarks for all using (true) with check (t
         closeBookmarkModal();
         closeCategoryModal();
         closeCloudModal();
+      }
+    });
+
+    // Re-sync when returning to tab or when #sync= link is opened in same tab
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && supabaseClient) {
+        syncFromCloud(false);
+      }
+    });
+    window.addEventListener('hashchange', () => {
+      if ((window.location.hash || '').startsWith('#sync=')) {
+        applySyncFromHash();
+        initSupabase();
       }
     });
 
